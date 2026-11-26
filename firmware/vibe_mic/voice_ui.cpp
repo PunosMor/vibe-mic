@@ -9,7 +9,7 @@
 #include "pin_config.h"
 
 // "Light key" UI: the screen reads as a frosted key lit from behind. The light scene
-// stays put; recording is shown locally (the voice sweep lights up, a red dot blinks),
+// stays put; recording is shown locally (glowing dots bounce, a red dot blinks),
 // so pressing never repaints the whole panel.
 //
 // Two pages share the glass panel area and the bottom buttons:
@@ -22,7 +22,6 @@
 LV_FONT_DECLARE(ui_font_title);   // HarmonyOS Sans Bold 30
 LV_FONT_DECLARE(ui_font_button);  // HarmonyOS Sans Bold 22
 LV_FONT_DECLARE(ui_font_body);    // HarmonyOS Sans Regular 16
-LV_FONT_DECLARE(ui_font_timer);   // Bahnschrift 56, digits only
 LV_FONT_DECLARE(ui_font_mono);    // Cascadia Mono 20
 
 namespace {
@@ -168,7 +167,6 @@ lv_obj_t *statusLabel;
 lv_obj_t *agentMiniDot;
 lv_obj_t *agentMiniLabel;
 lv_obj_t *viz;
-lv_obj_t *timerLabel;
 lv_obj_t *titleLabel;
 lv_obj_t *hintLabel;
 
@@ -194,8 +192,6 @@ uint32_t listeningStartedAt = 0;
 // Loudest 10 ms frame RMS since the UI last looked (written by the audio task).
 volatile uint32_t audioRmsMax = 0;
 float smoothLevel = 0.0f;
-float sweep[kSweepBars];
-int sweepHead = 0;
 uint32_t lastWaveUpdate = 0;
 uint32_t lastBlink = 0;
 bool blinkOn = true;
@@ -468,8 +464,6 @@ void drawMicGlyph(lv_layer_t *layer, int cx, int cy) {
   lv_draw_line(layer, &line);
 }
 
-constexpr int kTrail = 3;  // spokes behind the head that are still fading out
-
 // Spoke directions and the idle ring's light falloff, computed once. The sweep is drawn
 // in many small render strips, so per-strip trig added up.
 float spokeCos[kSweepBars];
@@ -500,16 +494,6 @@ lv_area_t spokeAreaAt(int i, float cx, float cy) {
   return area;
 }
 
-// Screen-space bounding box of spoke i.
-lv_area_t spokeArea(int i) {
-  if (!spokeTableReady) {
-    buildSpokeTable();
-  }
-  lv_area_t coords;
-  lv_obj_get_coords(viz, &coords);
-  return spokeAreaAt(i, coords.x1 + kVizSize / 2, coords.y1 + kVizSize / 2);
-}
-
 bool areasOverlap(const lv_area_t &a, const lv_area_t &b) {
   return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
 }
@@ -537,27 +521,10 @@ void drawViz(lv_event_t *event) {
       continue;
     }
     float ca = spokeCos[i], sa = spokeSin[i];
-    float length;
-    if (listening) {
-      // Louder is longer and shifts from violet to cyan; the head and its trail glow white.
-      float level = sweep[i];
-      length = kVizBase + level * kVizReach;
-      lv_color_t base = mixColor(0x6A3BFF, 0x2BD9FF, level);
-      int age = (sweepHead - i + kSweepBars) % kSweepBars;
-      if (age <= kTrail) {
-        float glow = 1.0f - age / (float)(kTrail + 1);
-        spoke.color = lv_color_mix(lv_color_hex(0xF2FDFF), base, (uint8_t)(255 * glow));
-        spoke.opa = LV_OPA_COVER;
-      } else {
-        spoke.color = base;
-        spoke.opa = (lv_opa_t)(150 + 105 * level);
-      }
-    } else {
-      // Idle: a still ring, brightest where the scene's light falls (top left).
-      length = kVizBase;
-      spoke.color = lv_color_hex(kIdle.ring);
-      spoke.opa = (lv_opa_t)(60 + 150 * spokeLight[i]);
-    }
+    // A still ring, brightest where the scene's light falls (top left).
+    float length = kVizBase;
+    spoke.color = lv_color_hex(kIdle.ring);
+    spoke.opa = (lv_opa_t)(60 + 150 * spokeLight[i]);
     spoke.p1.x = (int32_t)(cx + ca * kVizInner);
     spoke.p1.y = (int32_t)(cy + sa * kVizInner);
     spoke.p2.x = (int32_t)(cx + ca * (kVizInner + length));
@@ -565,9 +532,176 @@ void drawViz(lv_event_t *event) {
     lv_draw_line(layer, &spoke);
   }
   lv_area_t micArea = {cx - 32, cy - 42, cx + 32, cy + 40};
-  if (!listening && areasOverlap(micArea, clip)) {
+  if (areasOverlap(micArea, clip)) {
     drawMicGlyph(layer, cx, cy);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Recording: four glowing dots bounce with the voice (after Google Assistant / Gemini).
+// They live in a 240x200 box in the middle of the talk panel. Drawing them with LVGL
+// would repaint the frosted glass behind them every frame, which this panel can't
+// afford (the scan-out starves and the screen flickers), so the glass behind the box is
+// captured once at boot and every frame is composed pixel by pixel in our own buffer:
+// background, additive halo, then the dots. LVGL then only copies one opaque image.
+constexpr int kDotsW = 240;
+constexpr int kDotsH = 180;
+constexpr int kDotCount = 4;
+constexpr int kDotSpacing = 34;
+constexpr int kDotRadius = 8;
+constexpr int kDotGlow = 22;      // a faint, wide glow under crisp solid dots
+constexpr int kDotMinH = 16;      // a resting dot is round
+constexpr int kDotReach = 34;     // a loud dot stretches into a short pill...
+constexpr int kDotJump = 30;      // ...and jumps up this far
+constexpr int kDotFloat = 6;      // quiet: dots float up and down in a wave
+constexpr int kDotMaxD2 = (kDotRadius + kDotGlow) * (kDotRadius + kDotGlow);
+constexpr uint32_t kDotColors[kDotCount] = {0x2BD9FF, 0x4F8BFF, 0x7B5CFF, 0xFF5CC8};
+
+lv_obj_t *dotsCanvas = nullptr;
+uint16_t *dotsBg = nullptr;   // the glass behind the box, captured at boot
+uint16_t *dotsBuf = nullptr;  // the frame being shown
+float dotLevel[kDotCount];
+// Indexed by squared distance from a dot's centre line, so the inner loop needs no sqrt.
+uint16_t dotCoverLut[kDotMaxD2 + 1];  // 0..256 body coverage (anti-aliased edge)
+uint8_t dotGlowLut[kDotMaxD2 + 1];    // glow strength
+// 4x4 ordered dither: the panel has only 32 levels of red and blue, so a soft glow would
+// show rings of colour steps; rounding against this pattern turns them into fine grain.
+constexpr uint8_t kBayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+
+void buildDotLuts() {
+  for (int d2 = 0; d2 <= kDotMaxD2; ++d2) {
+    const float d = sqrtf((float)d2);
+    const float cover = kDotRadius + 0.5f - d;
+    dotCoverLut[d2] = cover >= 1.0f ? 256 : (cover <= 0.0f ? 0 : (uint16_t)(cover * 256));
+    const float x = (d - kDotRadius) / kDotGlow;
+    dotGlowLut[d2] = x <= 0.0f ? 255 : (x >= 1.0f ? 0 : (uint8_t)(255 * powf(1 - x, 2.4f)));
+  }
+}
+
+inline int clamp255(int v) {
+  return v > 255 ? 255 : v;
+}
+
+// Area of the box touched by the previous frame; the whole box when it was just shown.
+lv_area_t dotsLastArea = {0, 0, kDotsW - 1, kDotsH - 1};
+
+struct DotShape {
+  int cx, segTop, segBottom;
+  float level;
+};
+
+void renderDots(uint32_t now) {
+  const float t = now / 1000.0f;
+  const int reach = kDotRadius + kDotGlow;
+  DotShape shapes[kDotCount];
+  lv_area_t area = {kDotsW, kDotsH, -1, -1};
+  for (int i = 0; i < kDotCount; ++i) {
+    // Quiet: the dots float in a wave. Speaking: each jumps and stretches with the voice.
+    const float level = dotLevel[i];
+    const float quiet = fmaxf(0.0f, 1.0f - level * 4.0f);
+    const int cy = kDotsH / 2 - (int)(quiet * kDotFloat * sinf(t * 3.2f - i * 0.9f) + level * kDotJump);
+    const int h = kDotMinH + (int)(level * kDotReach);
+    const int half = h / 2 - kDotRadius > 0 ? h / 2 - kDotRadius : 0;
+    const int cx = kDotsW / 2 - (kDotCount - 1) * kDotSpacing / 2 + i * kDotSpacing;
+    shapes[i] = {cx, cy - half, cy + half, level};
+    area.x1 = LV_MIN(area.x1, cx - reach);
+    area.x2 = LV_MAX(area.x2, cx + reach);
+    area.y1 = LV_MIN(area.y1, cy - half - reach);
+    area.y2 = LV_MAX(area.y2, cy + half + reach);
+  }
+  area.x1 = LV_MAX(area.x1, 0);
+  area.y1 = LV_MAX(area.y1, 0);
+  area.x2 = LV_MIN(area.x2, kDotsW - 1);
+  area.y2 = LV_MIN(area.y2, kDotsH - 1);
+  // Repaint where the dots are now and where they were: restore the glass there first.
+  lv_area_t dirty = {LV_MIN(area.x1, dotsLastArea.x1), LV_MIN(area.y1, dotsLastArea.y1),
+                     LV_MAX(area.x2, dotsLastArea.x2), LV_MAX(area.y2, dotsLastArea.y2)};
+  dotsLastArea = area;
+  for (int y = dirty.y1; y <= dirty.y2; ++y) {
+    memcpy(dotsBuf + y * kDotsW + dirty.x1, dotsBg + y * kDotsW + dirty.x1, lv_area_get_width(&dirty) * sizeof(uint16_t));
+  }
+
+  for (int i = 0; i < kDotCount; ++i) {
+    const int cx = shapes[i].cx, segTop = shapes[i].segTop, segBottom = shapes[i].segBottom;
+    const float level = shapes[i].level;
+    const int cr = channel(kDotColors[i], 16), cg = channel(kDotColors[i], 8), cb = channel(kDotColors[i], 0);
+    const int gain = 60 + (int)(90 * level);  // the glow brightens with the voice
+    const int x0 = cx - reach < 0 ? 0 : cx - reach;
+    const int x1 = cx + reach >= kDotsW ? kDotsW - 1 : cx + reach;
+    const int y0 = segTop - reach < 0 ? 0 : segTop - reach;
+    const int y1 = segBottom + reach >= kDotsH ? kDotsH - 1 : segBottom + reach;
+    for (int y = y0; y <= y1; ++y) {
+      const int dy = y < segTop ? segTop - y : (y > segBottom ? y - segBottom : 0);
+      const int dy2 = dy * dy;
+      if (dy2 > kDotMaxD2) {
+        continue;
+      }
+      uint16_t *row = dotsBuf + y * kDotsW;
+      for (int x = x0; x <= x1; ++x) {
+        const int dx = x - cx;
+        const int d2 = dx * dx + dy2;
+        if (d2 > kDotMaxD2) {
+          continue;
+        }
+        const uint16_t p = row[x];
+        int r = (p >> 8) & 0xF8, g = (p >> 3) & 0xFC, b = (p << 3) & 0xF8;
+        const int glow = dotGlowLut[d2] * gain >> 8;
+        r = clamp255(r + (cr * glow >> 8));
+        g = clamp255(g + (cg * glow >> 8));
+        b = clamp255(b + (cb * glow >> 8));
+        const int cover = dotCoverLut[d2];
+        if (cover) {  // solid, saturated dot with an anti-aliased edge
+          r += (cr - r) * cover >> 8;
+          g += (cg - g) * cover >> 8;
+          b += (cb - b) * cover >> 8;
+        }
+        // The box starts on a multiple of 4, so this matches the screen-wide pattern.
+        const int dither = kBayer[(y & 3) * 4 + (x & 3)];
+        r = clamp255(r + (dither >> 1));
+        g = clamp255(g + (dither >> 2));
+        b = clamp255(b + (dither >> 1));
+        row[x] = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+      }
+    }
+  }
+  lv_area_t box;
+  lv_obj_get_coords(dotsCanvas, &box);
+  lv_area_move(&dirty, box.x1, box.y1);
+  lv_obj_invalidate_area(dotsCanvas, &dirty);
+}
+
+void updateDots(uint32_t now) {
+  const float t = now / 1000.0f;
+  for (int i = 0; i < kDotCount; ++i) {
+    // Each dot follows the voice with its own rhythm, so they don't move in lockstep.
+    const float want = smoothLevel > 0.05f
+      ? smoothLevel * (0.55f + 0.45f * fabsf(sinf(t * (9.0f + i * 2.3f) + i * 1.7f)))
+      : 0.0f;
+    dotLevel[i] += (want - dotLevel[i]) * (want > dotLevel[i] ? 0.45f : 0.15f);
+  }
+  renderDots(now);
+}
+
+// Grab the glass behind the dot box from the frame buffer (ring hidden), once at boot.
+bool captureDotsBackground() {
+  const size_t bytes = kDotsW * kDotsH * sizeof(uint16_t);
+  dotsBg = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  dotsBuf = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!dotsBg || !dotsBuf) {
+    return false;
+  }
+  lv_obj_add_flag(viz, LV_OBJ_FLAG_HIDDEN);
+  lv_refr_now(display);
+  lv_area_t box;
+  lv_obj_get_coords(dotsCanvas, &box);
+  const uint16_t *fb = (const uint16_t *)gfx.getFramebuffer();
+  for (int y = 0; y < kDotsH; ++y) {
+    memcpy(dotsBg + y * kDotsW, fb + (box.y1 + y) * kScreen + box.x1, kDotsW * sizeof(uint16_t));
+  }
+  lv_obj_remove_flag(viz, LV_OBJ_FLAG_HIDDEN);
+  lv_canvas_set_buffer(dotsCanvas, dotsBuf, kDotsW, kDotsH, LV_COLOR_FORMAT_RGB565);
+  buildDotLuts();
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -812,9 +946,13 @@ void buildTalkPanel() {
 
   viz = makeBox(talkPanel, (kPanelW - kVizSize) / 2, 14, kVizSize, kVizSize, 0);
   lv_obj_add_event_cb(viz, drawViz, LV_EVENT_DRAW_MAIN, nullptr);
-  timerLabel = makeLabel(viz, "00:00", &ui_font_timer, kText);
-  lv_obj_center(timerLabel);
-  lv_obj_add_flag(timerLabel, LV_OBJ_FLAG_HIDDEN);
+  // Recording dots, shown instead of the ring while talking. They rest at y = 190 on
+  // screen, a little below the ring's centre, so they sit just above the title.
+  dotsCanvas = lv_canvas_create(talkPanel);
+  lv_obj_remove_flag(dotsCanvas, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_pos(dotsCanvas, (kPanelW - kDotsW) / 2, 80);
+  lv_obj_set_size(dotsCanvas, kDotsW, kDotsH);
+  lv_obj_add_flag(dotsCanvas, LV_OBJ_FLAG_HIDDEN);
 
   titleLabel = makeLabel(talkPanel, "按住说话", &ui_font_title, kText);
   lv_obj_align(titleLabel, LV_ALIGN_TOP_MID, 0, 266);
@@ -987,7 +1125,7 @@ bool initDisplay() {
   return true;
 }
 
-void updateSweep() {
+void updateVoiceLevel() {
   uint32_t rms = audioRmsMax;
   audioRmsMax = 0;
   // Map level in dB so background hiss (~RMS 35) stays flat and speech
@@ -1001,13 +1139,7 @@ void updateSweep() {
   }
   // Fast attack so syllables show immediately, slower release so it doesn't jitter.
   smoothLevel += (target - smoothLevel) * (target > smoothLevel ? 0.65f : 0.2f);
-  sweepHead = (sweepHead + 1) % kSweepBars;
-  sweep[sweepHead] = smoothLevel;
-  // Only the head, its trail and the spoke leaving the trail change this step.
-  for (int back = 0; back <= kTrail + 1; ++back) {
-    lv_area_t area = spokeArea((sweepHead - back + kSweepBars) % kSweepBars);
-    lv_obj_invalidate_area(viz, &area);
-  }
+  updateDots(millis());
 }
 
 // While talking the buttons stay put and only fade, so nothing jumps under the finger.
@@ -1022,18 +1154,23 @@ void applyButtonState() {
 // Only small, local changes: nothing here repaints the whole panel.
 void applyMainState() {
   fill(statusDot, listening ? kRecDot : kIdle.dot, LV_OPA_COVER);
-  lv_label_set_text(statusLabel, listening ? "录音中" : "就绪");
+  lv_label_set_text(statusLabel, listening ? "录音中  00:00" : "就绪");
   lv_obj_set_style_text_color(statusLabel, lv_color_hex(listening ? kRecText : kIdle.textSoft), 0);
   lv_label_set_text(titleLabel, listening ? "正在聆听" : "按住说话");
   lv_label_set_text(hintLabel, listening ? "松开结束" : "或按住 BOOT 键");
   applyButtonState();
-  if (listening) {
-    lv_label_set_text(timerLabel, "00:00");
-    lv_obj_remove_flag(timerLabel, LV_OBJ_FLAG_HIDDEN);
+  if (listening && dotsBg) {
+    for (float &level : dotLevel) {
+      level = 0.0f;
+    }
+    dotsLastArea = {0, 0, kDotsW - 1, kDotsH - 1};
+    renderDots(millis());
+    lv_obj_add_flag(viz, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(dotsCanvas, LV_OBJ_FLAG_HIDDEN);
   } else {
-    lv_obj_add_flag(timerLabel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(dotsCanvas, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(viz, LV_OBJ_FLAG_HIDDEN);
   }
-  lv_obj_invalidate(viz);
 }
 
 void updateAgentElapsed(uint32_t now) {
@@ -1124,6 +1261,9 @@ bool voice_ui_init(VoicePressCallback onTalk, VoiceActionCallback onApprove, Voi
   lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
   lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
   buildMainPage(screen);
+  if (!captureDotsBackground()) {
+    Serial.println("DOTS ALLOC FAILED");
+  }
   return true;
 }
 
@@ -1132,14 +1272,14 @@ void voice_ui_loop() {
     return;
   }
   uint32_t now = millis();
-  // ~30 fps: PARTIAL rendering only redraws the sweep area.
+  // ~30 fps: only the dot box is redrawn.
   if (listening && now - lastWaveUpdate >= 33) {
     lastWaveUpdate = now;
-    updateSweep();
+    updateVoiceLevel();
     uint32_t seconds = (now - listeningStartedAt) / 1000;
     if (seconds != lastShownSecond) {
       lastShownSecond = seconds;
-      lv_label_set_text_fmt(timerLabel, "%02u:%02u", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+      lv_label_set_text_fmt(statusLabel, "录音中  %02u:%02u", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
     }
   }
   if (listening && now - lastBlink >= 500) {
@@ -1168,9 +1308,6 @@ void voice_ui_set_listening(bool value) {
   lastShownSecond = 0;
   audioRmsMax = 0;
   blinkOn = true;
-  for (float &level : sweep) {
-    level = 0.0f;
-  }
   if (listening) {
     showPanel(false);  // BOOT can start dictation from the status page too
   }

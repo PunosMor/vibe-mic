@@ -77,6 +77,7 @@ WiFi 和 key 只保存在板子里，脚本不会打印。之后打开额度卡�
 | `firmware/vibe_mic/ui_font_*.c` | 字体，用 `design/make_fonts.sh` 生成 |
 | `firmware/lv_conf.h` | LVGL 配置 |
 | `claude_hooks/` | Claude Code hook 脚本和配置片段 |
+| `design/dots-preview.html` | 录音光点画法对比页（浏览器打开，用和板子相同的算法与 16 位色绘制） |
 | `tools/screenshot.py` | 从真机截屏（用示例数据），更新 `design/device/` |
 | `tools/setup_board.py` | 给板子配置 WiFi 和额度 key |
 

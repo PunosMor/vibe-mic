@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Vibe Mic 光点方案</title>
+<style>
+  body { margin: 0; padding: 24px; background: #0d0e12; color: #c9cede; font: 14px/1.6 "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; color: #f5f7ff; }
+  p.lead { margin: 0 0 16px; color: #8a90a8; max-width: 980px; }
+  .controls { margin-bottom: 20px; display: flex; gap: 12px; }
+  button { background: #1c1f2b; color: #e6e9f5; border: 1px solid #2c3142; border-radius: 8px; padding: 8px 14px; font: inherit; cursor: pointer; }
+  button.on { border-color: #2bd9ff; color: #2bd9ff; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, 480px); gap: 28px; }
+  figure { margin: 0; }
+  canvas { width: 480px; height: 480px; border-radius: 14px; display: block; box-shadow: 0 0 0 1px #262a38; image-rendering: pixelated; }
+  figcaption { margin-top: 10px; max-width: 480px; }
+  figcaption b { color: #f5f7ff; font-weight: 600; }
+  figcaption span { display: block; color: #8a90a8; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>谷歌光点 · 光效对比（1:1 板子像素）</h1>
+<p class="lead">每块都是板子的原尺寸 480×480。光点用和板子完全相同的算法逐像素画（同样的光晕公式、同样的 16 位色），网页上看到的就是板子上会出现的样子。</p>
+<div class="controls">
+  <button id="fake" class="on">模拟说话</button>
+  <button id="mic">用电脑麦克风</button>
+  <button id="quiet">安静</button>
+</div>
+<div class="grid" id="grid"></div>
+
+<script>
+const W = 480;
+// The dot box on the board, moved down so the resting dots sit at y = 190 (was 158),
+// just above the title, and still clear of it.
+const BOX = { x: 120, y: 100, w: 240, h: 180 };
+const grad = (cols, k) => {                       // colour along a palette, k in 0..1
+  const f = k * (cols.length - 1), i = Math.min(cols.length - 2, Math.floor(f)), t = f - i;
+  return cols[i].map((v, j) => Math.round(v + (cols[i + 1][j] - v) * t));
+};
+const CYAN = [43, 217, 255], BLUE = [79, 139, 255], VIOLET = [123, 92, 255], PINK = [255, 92, 200];
+const GOOGLE = { n: 4, spacing: 34, r: 8, colors: [CYAN, BLUE, VIOLET, PINK], layout: 'bounce', minH: 16, reach: 34, jump: 30 };
+
+// Each variant: geometry + glow parameters, and how bars follow the voice.
+const variants = [
+  {
+    ...GOOGLE, title: '旧版（对比）', desc: '位置偏高（静止在 y=158）；光晕没有抖动处理，16 位色下光晕一圈圈出现色阶；中间一条发白，像灯管轮廓。',
+    glow: 14, falloff: 1.5, gain: [175, 80], white: 80, whiteFrac: .5, restY: 58, dither: false,
+  },
+  {
+    ...GOOGLE, title: '方案 A · 实心光点', desc: '去掉光晕，四个干净饱满的实心彩点，边缘抗锯齿。最接近 Google 原版，清爽利落。位置下移到 y=190。',
+    glow: 1, falloff: 1, gain: [0, 0], white: 0, whiteFrac: .5, dither: false,
+  },
+  {
+    ...GOOGLE, title: '方案 B · 实心 + 淡淡柔光（现用）', desc: '实心彩点，下面垫一层很淡、很宽的柔光，说话时柔光变亮。加了抖动处理，柔光是平滑渐变，没有色阶。',
+    glow: 22, falloff: 2.4, gain: [60, 90], white: 0, whiteFrac: .5, dither: true,
+  },
+  {
+    ...GOOGLE, title: '方案 C · 发光光点（去色阶）', desc: '保留现在的发光感，但去掉中间的白线，并加抖动处理消除色阶。用来看看「光效难看」是不是色阶造成的。',
+    glow: 14, falloff: 1.5, gain: [165, 80], white: 0, whiteFrac: .5, dither: true,
+  },
+];
+
+// ---- voice input ---------------------------------------------------------------
+let mode = 'fake', analyser = null, abuf = null, smooth = 0;
+function fakeLevel(t) {
+  const phrase = (t % 4.2) < 3.0;
+  const syl = Math.max(0, Math.sin(t * 13.0) * 0.6 + Math.sin(t * 7.3) * 0.4);
+  return phrase ? Math.min(1, syl * 1.15) : 0.03;
+}
+function micLevel() {
+  analyser.getFloatTimeDomainData(abuf);
+  let s = 0; for (const v of abuf) s += v * v;
+  const db = 20 * Math.log10(Math.sqrt(s / abuf.length) + 1e-6);
+  return Math.min(1, Math.max(0, (db + 50) / 35));
+}
+const setMode = (m, b) => { mode = m; document.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); };
+document.getElementById('fake').onclick = e => setMode('fake', e.target);
+document.getElementById('quiet').onclick = e => setMode('quiet', e.target);
+document.getElementById('mic').onclick = async e => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const ctx = new AudioContext(); analyser = ctx.createAnalyser(); analyser.fftSize = 1024;
+    abuf = new Float32Array(analyser.fftSize); ctx.createMediaStreamSource(stream).connect(analyser);
+    setMode('mic', e.target);
+  } catch (err) { alert('打不开麦克风：' + err.message); }
+};
+
+// ---- board chrome (same as the real talk page while recording) -----------------
+function rr(g, x, y, w, h, r) {
+  g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+function chrome(g, t, withBox) {
+  if (withBox === 'status') {          // per frame: only the blinking dot and the clock change
+    g.fillStyle = Math.floor(t * 2) % 2 ? 'rgba(255,77,109,.3)' : '#FF4D6D'; g.beginPath(); g.arc(46, 51, 4, 0, 7); g.fill();
+    g.font = '16px "HarmonyOS Sans SC","Microsoft YaHei"'; g.textBaseline = 'middle'; g.textAlign = 'left';
+    g.fillStyle = '#FFD3DB'; g.fillText(`录音中  00:${String(Math.floor(t % 60)).padStart(2, '0')}`, 58, 51);
+    return;
+  }
+  const bg = g.createLinearGradient(0, 0, 0, W); bg.addColorStop(0, '#0B0D26'); bg.addColorStop(1, '#04050C');
+  g.fillStyle = bg; g.fillRect(0, 0, W, W);
+  for (const [x, y, r, c, a] of [[80, 60, 260, '106,59,255', .6], [440, 440, 290, '0,200,255', .45], [430, 30, 170, '46,123,255', .28]]) {
+    const b = g.createRadialGradient(x, y, 0, x, y, r); b.addColorStop(0, `rgba(${c},${a})`); b.addColorStop(1, `rgba(${c},0)`);
+    g.fillStyle = b; g.fillRect(0, 0, W, W);
+  }
+  rr(g, 20, 20, 440, 344, 32); g.fillStyle = 'rgba(14,16,34,.55)'; g.fill();
+  g.strokeStyle = 'rgba(255,255,255,.12)'; g.lineWidth = 1; g.stroke();
+  if (!withBox) return;
+  g.font = '16px "HarmonyOS Sans SC","Microsoft YaHei"'; g.textBaseline = 'middle';
+  g.fillStyle = '#A9B0D6'; g.textAlign = 'right'; g.fillText('空闲', 456, 51); g.textAlign = 'left';
+  g.fillStyle = '#8FB4FF'; g.beginPath(); g.arc(412, 51, 4, 0, 7); g.fill();
+  g.textAlign = 'center'; g.fillStyle = '#F5F7FF'; g.font = 'bold 30px "HarmonyOS Sans SC","Microsoft YaHei"'; g.fillText('正在聆听', 240, 304);
+  g.fillStyle = '#A9B0D6'; g.font = '16px "HarmonyOS Sans SC","Microsoft YaHei"'; g.fillText('松开结束', 240, 338);
+  rr(g, 20, 380, 214, 80, 22); g.fillStyle = 'rgba(30,34,52,.55)'; g.fill(); g.strokeStyle = 'rgba(255,255,255,.1)'; g.stroke();
+  rr(g, 246, 380, 214, 80, 22); const bb = g.createLinearGradient(246, 0, 460, 0);
+  bb.addColorStop(0, 'rgba(43,217,255,.35)'); bb.addColorStop(1, 'rgba(123,92,255,.35)'); g.fillStyle = bb; g.fill();
+  g.font = 'bold 22px "HarmonyOS Sans SC","Microsoft YaHei"';
+  g.fillStyle = 'rgba(245,247,255,.45)'; g.fillText('额度', 127, 420); g.fillStyle = 'rgba(8,10,31,.6)'; g.fillText('发送', 353, 420);
+  g.textAlign = 'left';
+}
+
+// ---- the board's compositor, ported 1:1 ------------------------------------------
+const to565 = (r, g, b) => ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+function makeLuts(v) {
+  const max = (v.r + v.glow) ** 2;
+  const cover = new Uint16Array(max + 1), white = new Uint8Array(max + 1), glow = new Uint8Array(max + 1);
+  for (let d2 = 0; d2 <= max; d2++) {
+    const d = Math.sqrt(d2);
+    const c = v.r + .5 - d; cover[d2] = c >= 1 ? 256 : c <= 0 ? 0 : (c * 256) | 0;
+    const inner = 1 - d / (v.r * v.whiteFrac); white[d2] = inner > 0 ? (v.white * inner) | 0 : 0;
+    const x = (d - v.r) / v.glow; glow[d2] = x <= 0 ? 255 : x >= 1 ? 0 : (255 * Math.pow(1 - x, v.falloff)) | 0;
+  }
+  return { max, cover, white, glow };
+}
+function bars(v, t) {      // -> [{cx, top, bottom, color, level}]
+  const out = [];
+  for (let i = 0; i < v.n; i++) {
+    const lv = v.level[i] * (v.weights ? v.weights[i] : 1);
+    const cx = (BOX.w >> 1) - ((v.n - 1) * v.spacing >> 1) + i * v.spacing;
+    let h = v.minH + lv * v.reach, cy = BOX.h >> 1;
+    const quiet = Math.max(0, 1 - v.level[i] * 4);
+    if (v.layout === 'bounce') {
+      cy = (v.restY ?? (BOX.h >> 1)) - quiet * 6 * Math.sin(t * 3.2 - i * .9) - lv * v.jump;
+    } else {
+      h += 3 * (1 + Math.sin(t * 2.4 + i * .8)) * quiet;
+    }
+    const half = Math.max(0, h / 2 - v.r) | 0;
+    if (v.layout === 'floor') {
+      const bottom = v.floor - v.r, top = Math.min(bottom, (v.floor - h + v.r) | 0);
+      out.push({ cx, top, bottom, color: v.colors[i], lv });
+    } else {
+      cy = cy | 0; out.push({ cx, top: cy - half, bottom: cy + half, color: v.colors[i], lv });
+    }
+  }
+  return out;
+}
+function compose(v, t) {
+  const buf = v.buf; buf.set(v.bg);
+  const L = v.luts, reach = v.r + v.glow;
+  for (const b of bars(v, t)) {
+    const [cr, cg, cb] = b.color, gain = (v.gain[0] + v.gain[1] * b.lv) | 0;
+    const x0 = Math.max(0, b.cx - reach), x1 = Math.min(BOX.w - 1, b.cx + reach);
+    const y0 = Math.max(0, b.top - reach), y1 = Math.min(BOX.h - 1, b.bottom + reach);
+    for (let y = y0; y <= y1; y++) {
+      const dy = y < b.top ? b.top - y : y > b.bottom ? y - b.bottom : 0, dy2 = dy * dy;
+      if (dy2 > L.max) continue;
+      for (let x = x0; x <= x1; x++) {
+        const dx = x - b.cx, d2 = dx * dx + dy2;
+        if (d2 > L.max) continue;
+        const i = y * BOX.w + x, p = buf[i];
+        let r = (p >> 8) & 0xF8, g = (p >> 3) & 0xFC, bl = (p << 3) & 0xF8;
+        const gl = (L.glow[d2] * gain) >> 8;
+        r = Math.min(255, r + ((cr * gl) >> 8)); g = Math.min(255, g + ((cg * gl) >> 8)); bl = Math.min(255, bl + ((cb * gl) >> 8));
+        const cov = L.cover[d2];
+        if (cov) {
+          const w = L.white[d2];
+          const tr = cr + (((255 - cr) * w) >> 8), tg = cg + (((255 - cg) * w) >> 8), tb = cb + (((255 - cb) * w) >> 8);
+          r += ((tr - r) * cov) >> 8; g += ((tg - g) * cov) >> 8; bl += ((tb - bl) * cov) >> 8;
+        }
+        if (v.dither) {   // ordered dither: round to the 16-bit grid with a 4x4 Bayer threshold
+          const d = BAYER[(y & 3) * 4 + (x & 3)];
+          r = Math.min(255, r + (d >> 1)); g = Math.min(255, g + (d >> 2)); bl = Math.min(255, bl + (d >> 1));
+        }
+        buf[i] = to565(r, g, bl);
+      }
+    }
+  }
+  if (v.reflect) {          // mirrored, fading copy of what is above the floor
+    for (let k = 1; k <= v.reflect; k++) {
+      const ys = v.floor - k, yd = v.floor + k; if (ys < 0 || yd >= BOX.h) break;
+      const a = (.32 * (1 - k / v.reflect) * 256) | 0;
+      for (let x = 0; x < BOX.w; x++) {
+        const s = buf[ys * BOX.w + x], o = v.bg[ys * BOX.w + x], d = buf[yd * BOX.w + x];
+        if (s === o) continue;
+        const add = (sh, m) => ((s >> sh & m) - (o >> sh & m)) * a >> 8;
+        let r = ((d >> 8) & 0xF8) + add(8, 0xF8), g = ((d >> 3) & 0xFC) + add(3, 0xFC), bl = ((d << 3) & 0xF8) + (((s << 3 & 0xF8) - (o << 3 & 0xF8)) * a >> 8);
+        buf[yd * BOX.w + x] = to565(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, bl)));
+      }
+    }
+  }
+  const img = v.img.data;
+  for (let i = 0; i < buf.length; i++) {
+    const p = buf[i], r = p >> 11 & 31, g = p >> 5 & 63, b = p & 31;
+    img[i * 4] = r << 3 | r >> 2; img[i * 4 + 1] = g << 2 | g >> 4; img[i * 4 + 2] = b << 3 | b >> 2; img[i * 4 + 3] = 255;
+  }
+  v.g.putImageData(v.img, BOX.x, BOX.y);
+}
+
+// ---- setup + loop -----------------------------------------------------------------
+const grid = document.getElementById('grid');
+for (const v of variants) {
+  const fig = document.createElement('figure'), cv = document.createElement('canvas');
+  cv.width = W; cv.height = W;
+  const cap = document.createElement('figcaption'); cap.innerHTML = `<b>${v.title}</b><span>${v.desc}</span>`;
+  fig.append(cv, cap); grid.append(fig);
+  v.g = cv.getContext('2d');
+  // The board shows everything in 16-bit colour (the scene dithered), so the static
+  // screen is drawn once and reduced to 16 bits the same way; the glass behind the box
+  // is read back from it.
+  chrome(v.g, 0, true);
+  v.base = v.g.getImageData(0, 0, W, W);
+  const px = v.base.data;
+  for (let y = 0, i = 0; y < W; y++) {
+    for (let x = 0; x < W; x++, i += 4) {
+      const d = BAYER[(y & 3) * 4 + (x & 3)];
+      const p = to565(Math.min(255, px[i] + (d >> 1)), Math.min(255, px[i + 1] + (d >> 2)), Math.min(255, px[i + 2] + (d >> 1)));
+      const r = p >> 11 & 31, g = p >> 5 & 63, b = p & 31;
+      px[i] = r << 3 | r >> 2; px[i + 1] = g << 2 | g >> 4; px[i + 2] = b << 3 | b >> 2;
+    }
+  }
+  v.bg = new Uint16Array(BOX.w * BOX.h);
+  for (let y = 0; y < BOX.h; y++) {
+    for (let x = 0; x < BOX.w; x++) {
+      const i = ((BOX.y + y) * W + BOX.x + x) * 4;
+      v.bg[y * BOX.w + x] = to565(px[i], px[i + 1], px[i + 2]);
+    }
+  }
+  v.buf = new Uint16Array(v.bg.length); v.img = v.g.createImageData(BOX.w, BOX.h);
+  v.luts = makeLuts(v); v.level = new Array(v.n).fill(0);
+}
+let lastFrame = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - lastFrame < 33) return;          // the board runs at ~30 fps
+  lastFrame = now;
+  const t = now / 1000;
+  const level = mode === 'fake' ? fakeLevel(t) : mode === 'mic' ? micLevel() : .02;
+  smooth += (level - smooth) * (level > smooth ? .65 : .2);
+  for (const v of variants) {
+    for (let i = 0; i < v.n; i++) {          // same per-bar rhythm as the firmware
+      const want = smooth > .05 ? smooth * (.55 + .45 * Math.abs(Math.sin(t * (9 + i * 2.3) + i * 1.7))) : 0;
+      v.level[i] += (want - v.level[i]) * (want > v.level[i] ? .45 : .15);
+    }
+    v.g.putImageData(v.base, 0, 0);
+    chrome(v.g, t, 'status');
+    compose(v, t);
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

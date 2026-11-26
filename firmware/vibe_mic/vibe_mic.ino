@@ -353,7 +353,9 @@ void loop() {
   readSerialCommands();
   quota_client_poll();
   if (previewWave) {
-    voice_ui_set_audio_level(800 + (millis() / 7) % 2400);
+    // Fake speech for previews: a syllable roughly every 450 ms.
+    uint32_t phase = millis() % 450;
+    voice_ui_set_audio_level(phase < 180 ? 2600 - phase * 6 : 120);
   }
   updateButton();
   processPendingKey();
