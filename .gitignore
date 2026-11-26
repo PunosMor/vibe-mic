@@ -1,0 +1,6 @@
+.arduino-build/
+build/
+__pycache__/
+*.pyc
+# Holds the quota key: never commit it
+vibe_mic.json
