@@ -15,6 +15,15 @@ SET_LOOP_TASK_STACK_SIZE(32 * 1024);
 
 void voiceSetPressed(bool pressed);
 
+// The computer opened or closed the board's microphone (USB audio streaming on/off),
+// whichever app it was: drives the "录音中" indicator.
+void onAudioInterface(void *, esp_event_base_t, int32_t, void *eventData) {
+  auto *data = (arduino_usb_audio_card_event_data_t *)eventData;
+  if (data->interface_enable.interface == UAC_INTERFACE_MIC) {
+    voice_ui_set_mic_in_use(data->interface_enable.enable);
+  }
+}
+
 namespace {
 constexpr uint32_t kSampleRate = 16000;
 constexpr uint32_t kFrameMs = 10;
@@ -223,6 +232,7 @@ void setup() {
   USB.productName("Vibe Coding Mic");
   USB.manufacturerName("Vibe Mic");
   keyboard.begin();
+  audio.onEvent(ARDUINO_USB_AUDIO_CARD_INTERFACE_ENABLE_EVENT, onAudioInterface);
   audio.begin();
   USB.begin();
 
@@ -260,7 +270,7 @@ void setup() {
 //                                            Claude Code status line
 //   SHOT                                  -> dump the frame buffer (raw RGB565, 480x480);
 //                                            tools/screenshot.py turns it into a PNG
-//   PREVIEW <LISTEN|STOP|STATUS|TALK|QUOTA>
+//   PREVIEW <LISTEN|STOP|STATUS|TALK|QUOTA|SENT>
 //                                         -> show a screen without sending keys (for screenshots)
 bool previewWave = false;
 char commandLine[512];  // UTF-8: a Chinese character takes 3 bytes
@@ -328,13 +338,17 @@ void handleCommand(char *line) {
   } else if (strcmp(line, "PREVIEW LISTEN") == 0) {
     previewWave = true;
     voice_ui_set_listening(true);
+    voice_ui_set_mic_in_use(true);  // as if the computer were recording
   } else if (strcmp(line, "PREVIEW STOP") == 0) {
     previewWave = false;
     voice_ui_set_listening(false);
+    voice_ui_set_mic_in_use(false);
   } else if (strcmp(line, "PREVIEW STATUS") == 0) {
     voice_ui_show_status_page(true);
   } else if (strcmp(line, "PREVIEW QUOTA") == 0) {
     voice_ui_show_quota(true);
+  } else if (strcmp(line, "PREVIEW SENT") == 0) {
+    voice_ui_show_sent();
   } else if (strcmp(line, "PREVIEW TALK") == 0) {
     voice_ui_show_status_page(false);
   }

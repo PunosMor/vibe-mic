@@ -10,6 +10,9 @@ bool voice_ui_init(VoicePressCallback onTalk, VoiceActionCallback onApprove, Voi
 void voice_ui_loop();
 void voice_ui_set_listening(bool listening);
 void voice_ui_set_audio_level(uint32_t rms);
+// The computer started / stopped recording from the board's microphone (any app).
+// Safe to call from the USB event task.
+void voice_ui_set_mic_in_use(bool inUse);
 // Agent status pushed from Claude Code hooks: state is idle|working|waiting|done|error,
 // tool/detail are short ASCII strings (may be empty).
 void voice_ui_set_agent(const char *state, const char *tool, const char *detail);
@@ -27,6 +30,7 @@ void voice_ui_set_quota_refresh(VoiceActionCallback onRefresh);
 // Screen previews for the PREVIEW serial command (used when taking screenshots).
 void voice_ui_show_status_page(bool show);
 void voice_ui_show_quota(bool show);
+void voice_ui_show_sent();  // the "已发送" moment after the send button, for screenshots
 
 // The on-screen frame buffer (480x480 RGB565), dumped by the SHOT serial command.
 const uint16_t *voice_ui_framebuffer();

@@ -198,7 +198,6 @@ VoiceActionCallback cancelCallback;
 bool listening = false;
 bool touchReady = false;
 bool showingStatus = false;
-uint32_t listeningStartedAt = 0;
 // Loudest 10 ms frame RMS since the UI last looked (written by the audio task).
 volatile uint32_t audioRmsMax = 0;
 float smoothLevel = 0.0f;
@@ -206,6 +205,11 @@ uint32_t lastWaveUpdate = 0;
 uint32_t lastBlink = 0;
 bool blinkOn = true;
 uint32_t lastShownSecond = UINT32_MAX;
+// Top-left indicator: shown only while the computer is recording from the board's mic,
+// whoever started it (the talk button, BOOT, or any app on the computer).
+volatile bool micInUseFlag = false;  // written by the USB event task
+bool micActive = false;
+uint32_t micSince = 0;
 int16_t touchX[5];
 int16_t touchY[5];
 
@@ -242,6 +246,16 @@ lv_point_t pressPoint;
 uint32_t pressAt = 0;
 bool pressMoved = false;
 bool talkFromTouch = false;
+// Raw finger state from the touch panel. Talking ends when the finger leaves the glass,
+// not when the pressed object changes: starting to talk on the status page switches to
+// the talk page under the finger, which must neither cut the recording short nor leave
+// the voice hotkey held.
+bool fingerDown = false;
+// The status page was brought forward because the agent waits for a decision; it goes
+// back to the talk page once that is over, unless the user moved between pages meanwhile.
+constexpr uint32_t kWaitJumpDelayMs = 1200;  // ignore permission checks that settle at once
+uint32_t waitJumpAt = 0;
+bool autoShownStatus = false;
 
 uint32_t millisTick() {
   return millis();
@@ -269,6 +283,7 @@ void readTouch(lv_indev_t *indev, lv_indev_data_t *data) {
     return;
   }
   uint8_t touched = touch.getPoint(touchX, touchY, touch.getSupportTouchPoint());
+  fingerDown = touched != 0;
   if (touched == 0) {
     data->state = LV_INDEV_STATE_REL;
     return;
@@ -894,6 +909,8 @@ void showQuota(bool show) {
 
 void showPanel(bool status) {
   showQuota(false);
+  autoShownStatus = false;  // any page change cancels the automatic round trip
+  waitJumpAt = 0;
   if (status == showingStatus) {
     return;
   }
@@ -943,11 +960,7 @@ void panelEvent(lv_event_t *event) {
     }
   } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
     if (talkFromTouch) {
-      talkFromTouch = false;
-      if (talkCallback) {
-        talkCallback(false);
-      }
-      return;
+      return;  // voice_ui_loop() ends the talk when the finger actually lifts
     }
     int dx = currentPoint().x - pressPoint.x;
     if (dx <= -kSwipeDistance) {
@@ -967,6 +980,38 @@ void addPanelEvents(lv_obj_t *panel, bool canTalk) {
   lv_obj_add_event_cb(panel, panelEvent, LV_EVENT_PRESS_LOST, userData);
 }
 
+// "已发送": the send button only presses Enter; whether that really submitted a prompt is
+// known when Claude Code's UserPromptSubmit hook answers with TASK. Only then, and only
+// shortly after the button, the top-right agent label says "已发送" for a moment before
+// going back to the agent's state.
+constexpr uint32_t kSendConfirmMs = 4000;  // TASK must arrive within this after the button
+constexpr uint32_t kSentShowMs = 2500;
+constexpr uint32_t kSentGreen = 0x3DF2C4;
+uint32_t sendPressedAt = 0;
+uint32_t sentShownAt = 0;
+
+// The top-right label: "已发送" while it is showing, otherwise the agent's state.
+void applyAgentMini() {
+  const bool sent = sentShownAt != 0;
+  lv_label_set_text(agentMiniLabel, sent ? "已发送" : agentStyle->title);
+  lv_obj_set_style_text_color(agentMiniLabel, lv_color_hex(sent ? kSentGreen : kIdle.textSoft), 0);
+  fill(agentMiniDot, sent ? kSentGreen : agentStyle->color, LV_OPA_COVER);
+  lv_obj_align(agentMiniLabel, LV_ALIGN_TOP_RIGHT, -22, 20);
+  lv_obj_align_to(agentMiniDot, agentMiniLabel, LV_ALIGN_OUT_LEFT_MID, -8, 1);
+}
+
+void showSent() {
+  sentShownAt = millis();
+  applyAgentMini();
+}
+
+void updateSent(uint32_t now) {
+  if (sentShownAt && now - sentShownAt >= kSentShowMs) {
+    sentShownAt = 0;
+    applyAgentMini();
+  }
+}
+
 void sendEvent(lv_event_t *event) {
   LV_UNUSED(event);
   if (listening) {
@@ -976,6 +1021,7 @@ void sendEvent(lv_event_t *event) {
     }
   } else if (sendCallback) {
     sendCallback();
+    sendPressedAt = millis();
   }
 }
 
@@ -1018,9 +1064,11 @@ void buildTalkPanel() {
   addPanelEvents(talkPanel, true);
 
   statusDot = makeBox(talkPanel, 22, 27, 8, 8, LV_RADIUS_CIRCLE);
-  fill(statusDot, kIdle.dot, LV_OPA_COVER);
-  statusLabel = makeLabel(talkPanel, "就绪", &ui_font_body, kIdle.textSoft);
+  fill(statusDot, kRecDot, LV_OPA_COVER);
+  statusLabel = makeLabel(talkPanel, "录音中  00:00", &ui_font_body, kRecText);
   lv_obj_set_pos(statusLabel, 38, 20);
+  lv_obj_add_flag(statusDot, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_flag(statusLabel, LV_OBJ_FLAG_HIDDEN);
 
   // What the agent is doing, in miniature; swipe left for the full status page.
   agentMiniLabel = makeLabel(talkPanel, "空闲", &ui_font_body, kIdle.textSoft);
@@ -1047,7 +1095,7 @@ void buildTalkPanel() {
 
 void buildStatusPanel() {
   statusPanel = makeGlass(mainPage, kMargin, kMargin, kPanelW, kPanelH, 32);
-  addPanelEvents(statusPanel, false);
+  addPanelEvents(statusPanel, true);  // hold anywhere to talk, on either page
   lv_obj_add_flag(statusPanel, LV_OBJ_FLAG_HIDDEN);
 
   lv_obj_t *source = makeLabel(statusPanel, "Claude Code", &ui_font_body, kIdle.textSoft);
@@ -1238,9 +1286,6 @@ void applyButtonState() {
 
 // Only small, local changes: nothing here repaints the whole panel.
 void applyMainState() {
-  fill(statusDot, listening ? kRecDot : kIdle.dot, LV_OPA_COVER);
-  lv_label_set_text(statusLabel, listening ? "录音中  00:00" : "就绪");
-  lv_obj_set_style_text_color(statusLabel, lv_color_hex(listening ? kRecText : kIdle.textSoft), 0);
   lv_label_set_text(titleLabel, listening ? "正在聆听" : "按住说话");
   lv_label_set_text(hintLabel, listening ? "松开结束" : "或按住 BOOT 键");
   applyButtonState();
@@ -1352,6 +1397,40 @@ bool voice_ui_init(VoicePressCallback onTalk, VoiceActionCallback onApprove, Voi
   return true;
 }
 
+namespace {
+// Show / hide the top-left "录音中" and keep its clock and blink going while in use.
+void updateMicIndicator(uint32_t now) {
+  const bool inUse = micInUseFlag;
+  if (inUse != micActive) {
+    micActive = inUse;
+    micSince = now;
+    lastShownSecond = UINT32_MAX;
+    blinkOn = true;
+    lastBlink = now;
+    lv_obj_set_style_bg_opa(statusDot, LV_OPA_COVER, 0);
+    lv_obj_set_flag(statusDot, LV_OBJ_FLAG_HIDDEN, !inUse);
+    lv_obj_set_flag(statusLabel, LV_OBJ_FLAG_HIDDEN, !inUse);
+  }
+  if (!micActive) {
+    return;
+  }
+  const uint32_t seconds = (now - micSince) / 1000;
+  if (seconds != lastShownSecond) {
+    lastShownSecond = seconds;
+    lv_label_set_text_fmt(statusLabel, "录音中  %02u:%02u", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+  }
+  if (now - lastBlink >= 500) {
+    lastBlink = now;
+    blinkOn = !blinkOn;
+    lv_obj_set_style_bg_opa(statusDot, blinkOn ? LV_OPA_COVER : 70, 0);
+  }
+}
+}  // namespace
+
+void voice_ui_set_mic_in_use(bool inUse) {
+  micInUseFlag = inUse;
+}
+
 void voice_ui_loop() {
   if (!display) {
     return;
@@ -1361,18 +1440,24 @@ void voice_ui_loop() {
   if (listening && now - lastWaveUpdate >= 33) {
     lastWaveUpdate = now;
     updateVoiceLevel();
-    uint32_t seconds = (now - listeningStartedAt) / 1000;
-    if (seconds != lastShownSecond) {
-      lastShownSecond = seconds;
-      lv_label_set_text_fmt(statusLabel, "录音中  %02u:%02u", (unsigned)(seconds / 60), (unsigned)(seconds % 60));
+  }
+  updateMicIndicator(now);
+  if (talkFromTouch && !fingerDown) {
+    talkFromTouch = false;
+    if (talkCallback) {
+      talkCallback(false);
     }
   }
-  if (listening && now - lastBlink >= 500) {
-    lastBlink = now;
-    blinkOn = !blinkOn;
-    lv_obj_set_style_bg_opa(statusDot, blinkOn ? LV_OPA_COVER : 70, 0);
+  if (waitJumpAt && (int32_t)(now - waitJumpAt) >= 0) {
+    waitJumpAt = 0;
+    const bool stillWaiting = agentStyle->id[1] == 'a';
+    if (stillWaiting && !listening && !showingStatus) {
+      showPanel(true);
+      autoShownStatus = true;
+    }
   }
   updateAgentElapsed(now);
+  updateSent(now);
   if (showingQuota) {
     if (now - quotaOpenedAt >= kQuotaAutoCloseMs) {
       showQuota(false);
@@ -1388,11 +1473,8 @@ void voice_ui_set_listening(bool value) {
     return;
   }
   listening = value;
-  listeningStartedAt = millis();
   smoothLevel = 0.0f;
-  lastShownSecond = 0;
   audioRmsMax = 0;
-  blinkOn = true;
   if (listening) {
     showPanel(false);  // BOOT can start dictation from the status page too
   }
@@ -1469,10 +1551,7 @@ void voice_ui_set_agent(const char *state, const char *tool, const char *detail)
     fill(agentDot, style->color, LV_OPA_COVER);
     outline(agentBox, style->color, 70, 1);
     lv_obj_set_style_text_color(agentTool, lv_color_hex(style->color), 0);
-    lv_label_set_text(agentMiniLabel, style->title);
-    fill(agentMiniDot, style->color, LV_OPA_COVER);
-    lv_obj_align(agentMiniLabel, LV_ALIGN_TOP_RIGHT, -22, 20);
-    lv_obj_align_to(agentMiniDot, agentMiniLabel, LV_ALIGN_OUT_LEFT_MID, -8, 1);
+    applyAgentMini();  // waits until "已发送" has had its moment
   }
 
   bool hasStep = tool[0] || detail[0];
@@ -1498,9 +1577,20 @@ void voice_ui_set_agent(const char *state, const char *tool, const char *detail)
     lv_obj_align(agentDetail, LV_ALIGN_LEFT_MID, 16 + toolWidth, 0);
   }
 
-  // A permission prompt needs the user: bring the status page forward (unless talking).
-  if (stateChanged && style->id[1] == 'a' && !listening) {  // "waiting"
-    showPanel(true);
+  // A permission prompt needs the user: bring the status page forward (unless talking),
+  // after a moment so checks that settle by themselves don't flip pages, and go back to
+  // the talk page once it is answered.
+  if (stateChanged) {
+    const bool waiting = style->id[1] == 'a';
+    if (waiting && !listening && !showingStatus) {
+      waitJumpAt = millis() + kWaitJumpDelayMs;
+    } else if (!waiting) {
+      waitJumpAt = 0;
+      if (autoShownStatus && showingStatus && !listening) {
+        showPanel(false);
+      }
+      autoShownStatus = false;
+    }
   }
   if (stateChanged) {
     applyBottomBar();
@@ -1514,11 +1604,22 @@ void voice_ui_new_task() {
   stepCount = 0;
   filesChanged = 0;
   showProgress();
+  // Claude Code took a new prompt: if it came from the send button, say so.
+  if (sendPressedAt && millis() - sendPressedAt <= kSendConfirmMs) {
+    showSent();
+  }
+  sendPressedAt = 0;
 }
 
 void voice_ui_show_status_page(bool show) {
   if (mainPage) {
     showPanel(show);
+  }
+}
+
+void voice_ui_show_sent() {
+  if (mainPage) {
+    showSent();
   }
 }
 
