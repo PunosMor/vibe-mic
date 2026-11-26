@@ -1,0 +1,17 @@
+{
+  "name": "vibe-mic",
+  "version": "0.2.0",
+  "description": "Show Claude Code's status and your plan quota on the Vibe Mic desk controller (ESP32-S3 + 4\" touch screen)",
+  "author": {
+    "name": "PunosMor"
+  },
+  "homepage": "https://github.com/PunosMor/vibe-mic",
+  "repository": "https://github.com/PunosMor/vibe-mic",
+  "license": "MIT",
+  "keywords": [
+    "hardware",
+    "esp32",
+    "status",
+    "voice"
+  ]
+}

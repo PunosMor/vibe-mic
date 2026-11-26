@@ -254,7 +254,10 @@ void setup() {
 //   STATE <idle|working|waiting|done|error> [action|detail]
 //                                         -> agent status from Claude Code hooks
 //                                            (see claude_hooks/vibe_mic_hook.py)
-//   QUOTA used limit reset_min days_left week -> plan usage for the quota card
+//   QUOTA used limit reset_min days_left week -> relay plan usage (USD) for the quota card
+//   PLAN five_pct five_reset_min week_pct week_reset_min
+//                                         -> Claude subscription usage (percent) from the
+//                                            Claude Code status line
 //   SHOT                                  -> dump the frame buffer (raw RGB565, 480x480);
 //                                            tools/screenshot.py turns it into a PNG
 //   PREVIEW <LISTEN|STOP|STATUS|TALK|QUOTA>
@@ -313,6 +316,12 @@ void handleCommand(char *line) {
     if (sscanf(line + 6, "%f %f %d %d %f", &used, &limit, &resetMinutes, &daysLeft, &week) >= 2) {
       voice_ui_set_quota(used, limit, resetMinutes, daysLeft, week);
       Serial.println("OK QUOTA");
+    }
+  } else if (strncmp(line, "PLAN ", 5) == 0) {
+    float five = -1, week = -1;
+    int fiveReset = -1, weekReset = -1;
+    if (sscanf(line + 5, "%f %d %f %d", &five, &fiveReset, &week, &weekReset) >= 1) {
+      voice_ui_set_plan_quota(five, fiveReset, week, weekReset);
     }
   } else if (strcmp(line, "SHOT") == 0) {
     dumpFramebuffer();

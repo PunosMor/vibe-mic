@@ -5,7 +5,7 @@
 WIFI_PROFILE is a WiFi network this Windows PC has joined: its password is read from the
 saved profile (netsh), so it never has to be typed. Pass SSID to use another network name
 with the same password (e.g. the router's 2.4 GHz band; the ESP32 has no 5 GHz).
-The quota URL and key come from ~/.claude/hooks/vibe_mic.json:
+The quota URL and key come from ~/.claude/vibe-mic/config.json:
     {"quota_url": "https://.../v1/usage", "quota_key": "..."}
 Secrets are sent to the board only; nothing secret is printed. Needs pyserial.
 """
@@ -19,7 +19,8 @@ import time
 import serial
 from serial.tools import list_ports
 
-CONFIG = os.path.expanduser("~/.claude/hooks/vibe_mic.json")
+# Same file the Claude Code plugin reads; the older location still works.
+CONFIG_PATHS = [os.path.expanduser("~/.claude/vibe-mic/config.json"), os.path.expanduser("~/.claude/hooks/vibe_mic.json")]
 
 
 def wifi_profile(name):
@@ -60,7 +61,10 @@ def main():
     ssid, password = wifi_profile(sys.argv[1])
     if len(sys.argv) > 2:
         ssid = sys.argv[2]
-    with open(CONFIG, encoding="utf-8") as f:
+    path = next((p for p in CONFIG_PATHS if os.path.exists(p)), None)
+    if not path:
+        sys.exit("no quota config: create ~/.claude/vibe-mic/config.json")
+    with open(path, encoding="utf-8") as f:
         config = json.load(f)
 
     device = next((p.device for p in list_ports.comports() if p.vid == 0x303A), None)

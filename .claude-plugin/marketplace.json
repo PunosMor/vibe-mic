@@ -1,0 +1,13 @@
+{
+  "name": "vibe-mic",
+  "owner": {
+    "name": "PunosMor"
+  },
+  "plugins": [
+    {
+      "name": "vibe-mic",
+      "source": "./claude-plugin",
+      "description": "Show Claude Code's status and your plan quota on the Vibe Mic desk controller (ESP32-S3 + 4\" touch screen)"
+    }
+  ]
+}

@@ -130,12 +130,18 @@ lv_obj_t *statusApproveButton;
 lv_obj_t *statusStopButton;
 lv_obj_t *statusBackButton;
 
-// Quota card, opened from the talk page's left button. Numbers come from the board's own
-// WiFi fetch (quota_client.cpp) and from QUOTA lines sent by the Claude Code hook.
+// Quota card, opened from the talk page's left button. Two kinds of source; the card shows
+// whichever reported last:
+//   relay plan  - dollars per day (sub2api-style /v1/usage): the board's own WiFi fetch
+//                 (quota_client.cpp) or QUOTA lines from the Claude Code hook
+//   Claude plan - percent of the 5-hour and weekly limits: PLAN lines from the Claude
+//                 Code status line (claude-plugin/scripts/statusline.py)
 constexpr uint32_t kQuotaAutoCloseMs = 10000;
 constexpr int kQuotaBarW = kPanelW - 44;
 constexpr int kQuotaButtonBarW = kButtonW - 56;
 lv_obj_t *quotaPanel;
+lv_obj_t *quotaSourceLabel;
+lv_obj_t *quotaTitleLabel;
 lv_obj_t *quotaButtonLabel;
 lv_obj_t *quotaButtonBar;
 lv_obj_t *quotaUsedLabel;
@@ -154,6 +160,10 @@ float quotaLimit = 0.0f;
 float quotaWeek = 0.0f;
 int quotaResetMin = -1;
 int quotaDaysLeft = -1;
+bool quotaIsPlan = false;    // showing the Claude subscription instead of the relay plan
+float planFivePct = -1.0f;   // percent used, -1 when Claude Code didn't report the window
+float planWeekPct = -1.0f;
+int planWeekResetMin = -1;
 uint32_t quotaAt = 0;
 uint32_t quotaOpenedAt = 0;
 uint32_t quotaRefreshedAt = 0;
@@ -732,12 +742,94 @@ uint32_t quotaColor(float fraction) {
   return fraction < 0.7f ? 0x2BD9FF : fraction < 0.9f ? 0xFF9A3C : 0xFF4D6D;
 }
 
+void applyUpdatedLabel(uint32_t ageMinutes) {
+  char text[48];
+  if (quotaStatusText) {
+    lv_label_set_text(quotaUpdatedLabel, quotaStatusText);
+  } else if (ageMinutes == 0) {
+    lv_label_set_text(quotaUpdatedLabel, "刚刚更新");
+  } else {
+    snprintf(text, sizeof(text), "更新于 %lu 分钟前", (unsigned long)ageMinutes);
+    lv_label_set_text(quotaUpdatedLabel, text);
+  }
+}
+
+// "3 小时 20 分后重置" / "2 天后重置", counted down from when the numbers arrived.
+void formatReset(char *text, size_t size, int minutes) {
+  minutes = minutes < 0 ? 0 : minutes;
+  if (minutes >= 48 * 60) {
+    snprintf(text, size, "%d 天后重置", (minutes + 12 * 60) / (24 * 60));
+  } else if (minutes >= 60) {
+    snprintf(text, size, "%d 小时 %d 分后重置", minutes / 60, minutes % 60);
+  } else {
+    snprintf(text, size, "%d 分后重置", minutes);
+  }
+}
+
+// Claude subscription: the 5-hour window is the headline, the weekly one below it.
+void applyPlanView(uint32_t now) {
+  const uint32_t ageMinutes = (now - quotaAt) / 60000;
+  const float five = planFivePct >= 0.0f ? fminf(planFivePct, 100.0f) / 100.0f : 0.0f;
+  const float week = planWeekPct >= 0.0f ? fminf(planWeekPct, 100.0f) / 100.0f : 0.0f;
+  // The button shows whichever limit is closer to running out.
+  const float tightest = fmaxf(five, week);
+  const uint32_t tightColor = quotaColor(tightest);
+  lv_obj_set_width(quotaButtonBar, (int)(kQuotaButtonBarW * tightest));
+  fill(quotaButtonBar, tightColor, LV_OPA_COVER);
+  lv_obj_set_style_text_color(quotaButtonLabel, lv_color_hex(tightest < 0.7f ? kText : tightColor), 0);
+
+  char text[64];
+  const uint32_t color = quotaColor(five);
+  lv_label_set_text(quotaSourceLabel, "Claude 订阅");
+  lv_label_set_text(quotaExpireLabel, "");
+  lv_label_set_text(quotaTitleLabel, "5 小时额度");
+  if (planFivePct >= 0.0f) {
+    snprintf(text, sizeof(text), "%d%%", (int)lroundf(five * 100.0f));
+    lv_label_set_text(quotaUsedLabel, text);
+    lv_label_set_text(quotaLimitLabel, "已用");
+    snprintf(text, sizeof(text), "剩余 %d%%", 100 - (int)lroundf(five * 100.0f));
+    lv_label_set_text(quotaRemainLabel, text);
+  } else {
+    lv_label_set_text(quotaUsedLabel, "--");
+    lv_label_set_text(quotaLimitLabel, "");
+    lv_label_set_text(quotaRemainLabel, "");
+  }
+  lv_obj_update_layout(quotaUsedLabel);
+  lv_obj_align_to(quotaLimitLabel, quotaUsedLabel, LV_ALIGN_OUT_RIGHT_BOTTOM, 10, -5);
+  lv_label_set_text(quotaPctLabel, "");
+  lv_obj_set_width(quotaBarFill, (int)(kQuotaBarW * five));
+  fill(quotaBarFill, color, LV_OPA_COVER);
+  if (quotaResetMin >= 0 && planFivePct >= 0.0f) {
+    formatReset(text, sizeof(text), quotaResetMin - (int)ageMinutes);
+    lv_label_set_text(quotaResetLabel, text);
+  } else {
+    lv_label_set_text(quotaResetLabel, "");
+  }
+  if (planWeekPct >= 0.0f) {
+    char reset[32] = "";
+    if (planWeekResetMin >= 0) {
+      formatReset(reset, sizeof(reset), planWeekResetMin - (int)ageMinutes);
+    }
+    snprintf(text, sizeof(text), "本周已用 %d%%   %s", (int)lroundf(week * 100.0f), reset);
+    lv_label_set_text(quotaWeekLabel, text);
+  } else {
+    lv_label_set_text(quotaWeekLabel, "");
+  }
+  applyUpdatedLabel(ageMinutes);
+}
+
 // Fill the quota card and the little bar inside the quota button.
 void applyQuotaView(uint32_t now) {
   quotaRefreshedAt = now;
   if (!quotaKnown) {
     return;
   }
+  if (quotaIsPlan) {
+    applyPlanView(now);
+    return;
+  }
+  lv_label_set_text(quotaSourceLabel, "套餐");
+  lv_label_set_text(quotaTitleLabel, "今日已用");
   float fraction = quotaLimit > 0.0f ? quotaUsed / quotaLimit : 0.0f;
   fraction = fraction < 0.0f ? 0.0f : fraction > 1.0f ? 1.0f : fraction;
   uint32_t color = quotaColor(fraction);
@@ -779,14 +871,7 @@ void applyQuotaView(uint32_t now) {
     snprintf(text, sizeof(text), "%d 天后到期", quotaDaysLeft);
     lv_label_set_text(quotaExpireLabel, text);
   }
-  if (quotaStatusText) {
-    lv_label_set_text(quotaUpdatedLabel, quotaStatusText);
-  } else if (ageMinutes == 0) {
-    lv_label_set_text(quotaUpdatedLabel, "刚刚更新");
-  } else {
-    snprintf(text, sizeof(text), "更新于 %lu 分钟前", (unsigned long)ageMinutes);
-    lv_label_set_text(quotaUpdatedLabel, text);
-  }
+  applyUpdatedLabel(ageMinutes);
 }
 
 // The quota card temporarily takes the talk panel's place.
@@ -1011,13 +1096,13 @@ void buildQuotaPanel() {
   lv_obj_add_event_cb(quotaPanel, quotaPanelEvent, LV_EVENT_CLICKED, nullptr);
   lv_obj_add_flag(quotaPanel, LV_OBJ_FLAG_HIDDEN);
 
-  lv_obj_t *source = makeLabel(quotaPanel, "套餐", &ui_font_body, kIdle.textSoft);
-  lv_obj_set_pos(source, 22, 20);
+  quotaSourceLabel = makeLabel(quotaPanel, "套餐", &ui_font_body, kIdle.textSoft);
+  lv_obj_set_pos(quotaSourceLabel, 22, 20);
   quotaExpireLabel = makeLabel(quotaPanel, "", &ui_font_body, kIdle.textSoft);
   lv_obj_align(quotaExpireLabel, LV_ALIGN_TOP_RIGHT, -22, 20);
 
-  lv_obj_t *today = makeLabel(quotaPanel, "今日已用", &ui_font_body, kIdle.textSoft);
-  lv_obj_set_pos(today, 24, 70);
+  quotaTitleLabel = makeLabel(quotaPanel, "今日已用", &ui_font_body, kIdle.textSoft);
+  lv_obj_set_pos(quotaTitleLabel, 24, 70);
   quotaUsedLabel = makeLabel(quotaPanel, "--", &ui_font_title, kText);
   lv_obj_set_pos(quotaUsedLabel, 22, 96);
   quotaLimitLabel = makeLabel(quotaPanel, "", &ui_font_body, kIdle.textSoft);
@@ -1325,11 +1410,27 @@ void voice_ui_set_quota(float used, float limit, int resetMinutes, int daysLeft,
     return;
   }
   quotaKnown = true;
+  quotaIsPlan = false;
   quotaUsed = used;
   quotaLimit = limit;
   quotaResetMin = resetMinutes;
   quotaDaysLeft = daysLeft;
   quotaWeek = weekUsed;
+  quotaAt = millis();
+  applyQuotaView(quotaAt);
+}
+
+void voice_ui_set_plan_quota(float fivePct, int fiveResetMin, float weekPct, int weekResetMin) {
+  if (!mainPage) {
+    return;
+  }
+  quotaKnown = true;
+  quotaIsPlan = true;
+  quotaStatusText = nullptr;
+  planFivePct = fivePct;
+  quotaResetMin = fiveResetMin;
+  planWeekPct = weekPct;
+  planWeekResetMin = weekResetMin;
   quotaAt = millis();
   applyQuotaView(quotaAt);
 }

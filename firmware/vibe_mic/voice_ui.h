@@ -17,6 +17,9 @@ void voice_ui_set_agent(const char *state, const char *tool, const char *detail)
 void voice_ui_new_task();
 // Today's plan usage in USD from the quota service; resetMinutes/daysLeft are -1 if unknown.
 void voice_ui_set_quota(float used, float limit, int resetMinutes, int daysLeft, float weekUsed);
+// Claude subscription usage from the Claude Code status line: percent used of the 5-hour
+// and weekly limits (-1 when unknown) and minutes until each resets (-1 when unknown).
+void voice_ui_set_plan_quota(float fivePct, int fiveResetMin, float weekPct, int weekResetMin);
 // Short status shown on the quota card instead of "updated N minutes ago" (nullptr clears).
 void voice_ui_set_quota_status(const char *text);
 // Called when the quota card opens, so the board can fetch fresh numbers.

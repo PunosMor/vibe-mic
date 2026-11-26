@@ -39,6 +39,7 @@ STANDARD_SCREENS = [
     # Opening the card starts a WiFi refresh; let it finish, then overwrite it with demo numbers.
     (["STATE done", "PREVIEW QUOTA"], 4.0, None),
     ([DEMO_QUOTA], 0.8, "quota.png"),
+    (["PLAN 23.5 187 41.2 4210"], 0.8, "quota-plan.png"),  # Claude subscription (status line)
 ]
 RESTORE = ["STATE idle", "PREVIEW TALK"]
 

@@ -1,23 +1,19 @@
 """Claude Code hook: push the agent's status to the Vibe Mic board.
 
-Claude Code runs this for each configured hook event and passes the event as JSON on
-stdin. We turn it into one line for the board's USB serial port, e.g.
+Claude Code runs this for each hook event (see ../hooks/hooks.json) and passes the event as
+JSON on stdin. It becomes a line or two for the board's USB serial port, e.g.
 
-    STATE working Bash|npm run test
-    STATE waiting Bash|
+    STATE working 写代码|voice_ui.cpp
+    STATE waiting 执行命令|
     STATE done
 
-and exit straight away. Standard library only; never prints to stdout (UserPromptSubmit
-would add stdout to the conversation) and always exits 0, so a missing board never
-blocks Claude Code.
+The board shows a human-level action (读文件, 写代码, 编译构建...) rather than raw commands.
+Standard library only; never prints to stdout (UserPromptSubmit would add it to the
+conversation) and always exits 0, so a missing board never blocks Claude Code.
 
-Hook events used (see claude_hooks/settings-snippet.json):
-    SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Notification, Stop, SessionEnd
-
-Install: copy this file to ~/.claude/hooks/vibe_mic_hook.py and merge settings-snippet.json
-into ~/.claude/settings.json. The copy matters: on Windows the hook command runs through
-bash, and a non-ASCII path (like this repo's) reaches Python garbled, so the script is
-never found. Re-copy after editing this file.
+Optional relay quota: ~/.claude/vibe-mic/config.json (or the older ~/.claude/hooks/vibe_mic.json)
+with {"quota_url": "https://.../v1/usage", "quota_key": "..."} for a sub2api-style relay.
+Claude subscription quota comes from the status line instead (statusline.py).
 """
 
 import datetime
@@ -25,16 +21,23 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
 import urllib.request
-import winreg
 
-PORT_CACHE = os.path.join(tempfile.gettempdir(), "vibe_mic_port.txt")
-ESPRESSIF_USB_KEY = r"SYSTEM\CurrentControlSet\Enum\USB"
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import vibe_mic_serial  # noqa: E402
+
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+# A fixed place for the status line script: the plugin's own folder changes with each version.
+STABLE_DIR = os.path.join(CLAUDE_DIR, "vibe-mic")
+CONFIG_PATHS = (os.path.join(STABLE_DIR, "config.json"), os.path.join(CLAUDE_DIR, "hooks", "vibe_mic.json"))
 
 
+# --- What the board can draw --------------------------------------------------
 CJK_PUNCTUATION = set("，。！？：；、（）《》“”‘’—…·【】～")
 
 
@@ -62,8 +65,8 @@ def short_path(value):
     return os.path.basename(str(value or "").rstrip("/\\"))
 
 
+# --- Events -> board lines ------------------------------------------------------
 # What the agent is doing, at the level a person cares about: (action, what it acts on).
-# Raw commands and tool names are deliberately left out.
 BASH_KINDS = (
     (r"\b(pytest|jest|vitest|mocha|unittest|go test|cargo test|npm (run )?test|pnpm test|yarn test)\b", "运行测试"),
     (r"\b(build|compile|make|cmake|tsc|webpack|vite build|arduino-cli|gradle|mvn)\b", "编译构建"),
@@ -103,6 +106,9 @@ def describe_tool(name, tool_input):
     return "调用工具", ""
 
 
+STOP_FAILURES = {"rate_limit": "额度用完了", "billing_error": "余额不足"}
+
+
 def event_to_lines(event):
     name = event.get("hook_event_name", "")
     if name in ("SessionStart", "SessionEnd"):
@@ -112,89 +118,43 @@ def event_to_lines(event):
         return ["TASK", "STATE working 思考中|"]
     if name in ("PreToolUse", "PermissionRequest"):
         action, target = describe_tool(event.get("tool_name", ""), event.get("tool_input"))
+        # PermissionRequest fires the moment Claude Code asks for approval.
         state = "waiting" if name == "PermissionRequest" else "working"
         return [f"STATE {state} {clean(action, 12)}|{clean(target)}"]
     if name == "PostToolUse":
-        # The tool ran, so any permission prompt has been answered.
-        return ["STATE working"]
+        return ["STATE working"]  # the tool ran, so any permission prompt was answered
     if name == "Notification":
-        message = event.get("message", "")
-        if "permission" in message.lower():
-            # Keep the step from PreToolUse on screen: that is what is being asked about.
-            return ["STATE waiting"]
-        # "Claude is waiting for your input" and similar: the turn is over.
-        return ["STATE done"]
+        kind = event.get("notification_type", "")
+        if kind in ("permission_prompt", "elicitation_dialog", "agent_needs_input"):
+            return ["STATE waiting"]  # keep the step from PreToolUse on screen
+        if kind == "idle_prompt":
+            return ["STATE done"]
+        if not kind:  # older Claude Code without notification_type
+            return ["STATE waiting"] if "permission" in event.get("message", "").lower() else ["STATE done"]
+        return []
     if name == "Stop":
         return ["STATE done"]
+    if name == "StopFailure":
+        reason = STOP_FAILURES.get(event.get("error", ""), "请求失败")
+        return [f"STATE error {reason}|"]
     return []
 
 
-def candidate_ports():
-    """COM ports registered for Espressif USB devices, last working one first."""
-    ports = []
-    try:
-        with open(PORT_CACHE, encoding="ascii") as cache:
-            ports.append(cache.read().strip())
-    except OSError:
-        pass
-    try:
-        usb = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, ESPRESSIF_USB_KEY)
-    except OSError:
-        return ports
-    with usb:
-        index = 0
-        while True:
-            try:
-                device = winreg.EnumKey(usb, index)
-            except OSError:
-                break
-            index += 1
-            if not device.upper().startswith("VID_303A"):
-                continue
-            with winreg.OpenKey(usb, device) as device_key:
-                sub = 0
-                while True:
-                    try:
-                        instance = winreg.EnumKey(device_key, sub)
-                    except OSError:
-                        break
-                    sub += 1
-                    try:
-                        with winreg.OpenKey(device_key, instance + r"\Device Parameters") as params:
-                            port = winreg.QueryValueEx(params, "PortName")[0]
-                    except OSError:
-                        continue
-                    if port and port not in ports:
-                        ports.append(port)
-    return [p for p in ports if p]
-
-
-def send(lines):
-    payload = "".join(line + "\n" for line in lines if line).encode("utf-8")
-    if not payload:
-        return
-    for port in candidate_ports():
-        try:
-            with open(r"\\.\%s" % port, "wb", buffering=0) as device:
-                device.write(payload)
-        except OSError:
-            continue  # not plugged in, or another program holds the port
-        try:
-            with open(PORT_CACHE, "w", encoding="ascii") as cache:
-                cache.write(port)
-        except OSError:
-            pass
-        return
-
-
-# --- Quota -------------------------------------------------------------------
-# Optional: ~/.claude/hooks/vibe_mic.json with {"quota_url": ..., "quota_key": ...}
-# (a sub2api-style /v1/usage endpoint). Kept out of the repo because it holds a key.
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vibe_mic.json")
+# --- Relay quota (optional) ---------------------------------------------------
 QUOTA_STAMP = os.path.join(tempfile.gettempdir(), "vibe_mic_quota_stamp.txt")
 QUOTA_INTERVAL_S = 60
 # Only events that run in the background may spend time on the network.
 QUOTA_EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"}
+
+
+def load_config():
+    for path in CONFIG_PATHS:
+        try:
+            with open(path, encoding="utf-8") as config_file:
+                return json.load(config_file)
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def quota_due():
@@ -207,10 +167,8 @@ def quota_due():
 
 def quota_line():
     """'QUOTA used limit reset_minutes days_left week_used', or None."""
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as config_file:
-            config = json.load(config_file)
-    except (OSError, ValueError):
+    config = load_config()
+    if not config or not config.get("quota_url") or not config.get("quota_key"):
         return None
     with open(QUOTA_STAMP, "w", encoding="ascii") as stamp:
         stamp.write(str(time.time()))
@@ -239,18 +197,40 @@ def quota_line():
     return f"QUOTA {used:.2f} {limit:.2f} {reset_minutes} {days_left} {week:.2f}"
 
 
+# --- Status line install --------------------------------------------------------
+def install_statusline():
+    """Keep a copy of the status line script at a fixed path (~/.claude/vibe-mic/)."""
+    os.makedirs(STABLE_DIR, exist_ok=True)
+    for name in ("statusline.py", "vibe_mic_serial.py"):
+        source, target = os.path.join(HERE, name), os.path.join(STABLE_DIR, name)
+        try:
+            with open(source, "rb") as a:
+                new = a.read()
+            try:
+                with open(target, "rb") as b:
+                    if b.read() == new:
+                        continue
+            except OSError:
+                pass
+            shutil.copyfile(source, target)
+        except OSError:
+            pass
+
+
 def main():
     try:
-        # Claude Code sends UTF-8; sys.stdin would decode it with the Windows code page
-        # (GBK here) and turn Chinese file names into mojibake.
+        # Claude Code sends UTF-8; sys.stdin would decode it with the Windows code page.
         event = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        name = event.get("hook_event_name")
+        if name == "SessionStart":
+            install_statusline()
         lines = event_to_lines(event)
-        if event.get("hook_event_name") in QUOTA_EVENTS and quota_due():
+        if name in QUOTA_EVENTS and quota_due():
             try:
                 lines.append(quota_line())
             except Exception:
                 pass  # offline or quota service down: keep the last value on the board
-        send(lines)
+        vibe_mic_serial.send(lines)
     except Exception:  # never let the status display break Claude Code
         pass
     return 0

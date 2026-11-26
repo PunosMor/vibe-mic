@@ -4,13 +4,15 @@
 
 - 按住说话（触发豆包输入法语音）、一键发送、一键批准；
 - 屏幕上实时显示 Claude Code 在做什么（读文件、写代码、编译构建……），需要你确认时自动跳出来；
-- 点「额度」查看 AI 套餐今天用了多少（板子自己联网刷新）。
+- 点「额度」查看用量：Claude 订阅（Pro / Max）的 5 小时和每周额度，或中转站套餐今天花了多少。
+
+支持终端版 Claude Code、Claude 桌面 App 的 Code 页和 VS Code；Windows、macOS、Linux 都能用。
 
 插上 USB 后，电脑会看到一个 USB 键盘、一个 USB 麦克风和一个串口，不需要安装任何驱动或常驻程序。
 
-| 说话 | 录音中 | Claude Code 工作中 | 等你确认 | 额度 |
-| --- | --- | --- | --- | --- |
-| ![](design/device/idle.png) | ![](design/device/listening.png) | ![](design/device/status-working.png) | ![](design/device/status-waiting.png) | ![](design/device/quota.png) |
+| 说话 | 录音中 | Claude Code 工作中 | 等你确认 | Claude 订阅额度 | 中转站额度 |
+| --- | --- | --- | --- | --- | --- |
+| ![](design/device/idle.png) | ![](design/device/listening.png) | ![](design/device/status-working.png) | ![](design/device/status-waiting.png) | ![](design/device/quota-plan.png) | ![](design/device/quota.png) |
 
 ## 怎么用
 
@@ -44,19 +46,31 @@
 
 5. 上传。如果找不到端口或上传失败：按住 BOOT，按一下 RST，松开 BOOT，再上传。
 
-### 2. 显示 Claude Code 状态（Windows）
+### 2. Claude Code 插件（显示状态）
 
-1. 把 `claude_hooks/vibe_mic_hook.py` 复制到 `~/.claude/hooks/`。
-2. 把 `claude_hooks/settings-snippet.json` 里的 `hooks` 合并进 `~/.claude/settings.json`。
-3. 如果命令行里的 `python` 不是真正的 Python（例如微软商店的占位程序），改成 Python 的完整路径。
+在 Claude Code 里输入：
 
-hook 只用 Python 标准库，按 USB 设备号自动找到板子的串口；板子没插时什么也不做，也不会拖慢 Claude Code。脚本放在 `~/.claude/hooks/` 而不是仓库里，是因为 Windows 上中文路径传给 hook 会乱码。
+```
+/plugin marketplace add PunosMor/vibe-mic
+/plugin install vibe-mic@vibe-mic
+```
+
+桌面 App 里也可以在 Code 页点「+ → 添加插件」，添加 `PunosMor/vibe-mic`。装好后新开一个会话就生效。
+
+- 需要电脑上有 Python 3（只用标准库）。插件会依次尝试 `py -3` 和 `python3`；都没有时什么也不做，不会影响 Claude Code。
+- 插件按 USB 设备号自动找到板子的串口。macOS 上如果插着多个 `usbmodem` 设备，用环境变量 `VIBE_MIC_PORT` 指定，例如 `/dev/cu.usbmodem101`。
+- 之前手动在 `settings.json` 里配过 Vibe Mic hooks 的，装插件后把旧的删掉，否则每个事件会发两遍。
 
 ### 3. 额度（可选）
 
-额度卡读取兼容 sub2api 的 `/v1/usage` 接口（`daily_usage_usd`、`daily_limit_usd`、`weekly_usage_usd`、`expires_at`）。
+**Claude 订阅（Pro / Max，用 Claude 账号登录）：** 装好插件后在 Claude Code 里运行 `/vibe-mic:setup-statusline`，它会帮你在设置里加上状态栏。之后 Claude Code 每次更新状态栏时，都会把 5 小时额度和每周额度发给板子。
 
-1. 新建 `~/.claude/hooks/vibe_mic.json`：
+- 数据来自 Claude Code 官方状态栏（[文档](https://code.claude.com/docs/en/statusline)），只在终端版 Claude Code 里运行；桌面 App 用它自带的额度圆环。
+- 用 API Key 或中转站时，Claude Code 不提供订阅额度，这一项不会显示。
+
+**中转站（兼容 sub2api 的 `/v1/usage` 接口）：**
+
+1. 新建 `~/.claude/vibe-mic/config.json`：
 
    ```json
    {"quota_url": "https://你的服务/v1/usage", "quota_key": "你的 key"}
@@ -64,7 +78,7 @@ hook 只用 Python 标准库，按 USB 设备号自动找到板子的串口；�
 
 2. 运行 `python tools/setup_board.py <电脑上连过的 WiFi 名>`（需要 `pip install pyserial`）。WiFi 密码从 Windows 保存的配置里读，不用手输；板子只支持 2.4 GHz。
 
-WiFi 和 key 只保存在板子里，脚本不会打印。之后打开额度卡时板子会自己刷新，hook 每分钟也会顺带推送一次。
+WiFi 和 key 只保存在板子里，脚本不会打印。之后打开额度卡时板子会自己联网刷新，插件每分钟也会顺带推送一次。两种额度都配了时，显示最近收到的那一种。
 
 ## 目录
 
@@ -76,7 +90,8 @@ WiFi 和 key 只保存在板子里，脚本不会打印。之后打开额度卡�
 | `firmware/vibe_mic/es7210.*`、`audio_hal.h` | 麦克风 ADC 驱动（Espressif） |
 | `firmware/vibe_mic/ui_font_*.c` | 字体，用 `design/make_fonts.sh` 生成 |
 | `firmware/lv_conf.h` | LVGL 配置 |
-| `claude_hooks/` | Claude Code hook 脚本和配置片段 |
+| `claude-plugin/` | Claude Code 插件：hooks（状态）、状态栏脚本（订阅额度）、`/vibe-mic:setup-statusline` |
+| `.claude-plugin/marketplace.json` | 让这个仓库可以直接作为插件市场添加 |
 | `design/dots-preview.html` | 录音光点画法对比页（浏览器打开，用和板子相同的算法与 16 位色绘制） |
 | `tools/screenshot.py` | 从真机截屏（用示例数据），更新 `design/device/` |
 | `tools/setup_board.py` | 给板子配置 WiFi 和额度 key |
@@ -87,8 +102,9 @@ WiFi 和 key 只保存在板子里，脚本不会打印。之后打开额度卡�
 | --- | --- |
 | `PING` | 回复 `PONG VIBEMIC 1` |
 | `TASK` | 新任务，进度清零 |
-| `STATE <idle\|working\|waiting\|done\|error> [动作\|对象]` | Agent 状态（由 hook 发送） |
-| `QUOTA 已用 上限 重置分钟 剩余天数 本周已用` | 额度数据 |
+| `STATE <idle\|working\|waiting\|done\|error> [动作\|对象]` | Agent 状态（由插件发送） |
+| `QUOTA 已用 上限 重置分钟 剩余天数 本周已用` | 中转站额度（美元） |
+| `PLAN 5小时% 重置分钟 每周% 重置分钟` | Claude 订阅额度（百分比，由状态栏发送） |
 | `WIFI ssid\|密码`、`QKEY url\|key` | 存入 WiFi 和额度配置（不会回显） |
 | `NET`、`WIFISCAN` | 查看网络状态 / 扫描 WiFi |
 | `SHOT` | 导出屏幕帧缓冲（480×480 RGB565） |

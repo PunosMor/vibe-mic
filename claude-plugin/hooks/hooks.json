@@ -1,0 +1,110 @@
+{
+  "description": "Vibe Mic: show what Claude Code is doing on the desk controller's screen",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/vibe_mic_hook.py\" 2>/dev/null || true",
+            "timeout": 5,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}
