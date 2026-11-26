@@ -4,6 +4,8 @@
 #include <Wire.h>
 #include <lvgl.h>
 #include <math.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_lcd_panel_rgb.h>
 #include "TouchDrvGT911.hpp"
 #include "Arduino_GFX_Library.h"
 #include "pin_config.h"
@@ -102,19 +104,19 @@ Arduino_XCA9554SWSPI expander(
   &Wire,
   BOARD_EXPANDER_ADDRESS
 );
-Arduino_ESP32RGBPanel rgbPanel(
-  BOARD_LCD_DE, BOARD_LCD_VSYNC, BOARD_LCD_HSYNC, BOARD_LCD_PCLK,
-  BOARD_LCD_R0, BOARD_LCD_R1, BOARD_LCD_R2, BOARD_LCD_R3, BOARD_LCD_R4,
-  BOARD_LCD_G0, BOARD_LCD_G1, BOARD_LCD_G2, BOARD_LCD_G3, BOARD_LCD_G4, BOARD_LCD_G5,
-  BOARD_LCD_B0, BOARD_LCD_B1, BOARD_LCD_B2, BOARD_LCD_B3, BOARD_LCD_B4,
-  1, 10, 8, 50,
-  1, 10, 8, 20
-);
-Arduino_RGB_Display gfx(
-  BOARD_LCD_WIDTH, BOARD_LCD_HEIGHT, &rgbPanel, 0, true,
-  &expander, GFX_NOT_DEFINED, st7701_type1_init_operations,
-  sizeof(st7701_type1_init_operations)
-);
+// The ST7701 controller is configured once over the expander's software SPI; after that
+// pixels stream continuously from PSRAM over the 16-bit RGB bus.
+//
+// Two frame buffers, swapped on VSYNC: LVGL draws the next frame into the hidden buffer
+// and the panel switches to it only between two scans. With a single buffer, a big change
+// (page switch, start of dictation) was drawn while the panel was scanning it out, and
+// the top of the screen showed the new frame while the bottom still showed the old one.
+// 12 MHz pixel clock: (480+68) x (480+38) pixels per frame = ~42 frames per second.
+constexpr uint32_t kPixelClockHz = 12 * 1000 * 1000;
+esp_lcd_panel_handle_t panel = nullptr;
+void *frameBuffers[2] = {nullptr, nullptr};
+const void *frontBuffer = nullptr;
+TaskHandle_t flushTask = nullptr;
 TouchDrvGT911 touch;
 lv_display_t *display = nullptr;
 
@@ -241,11 +243,27 @@ uint32_t millisTick() {
   return millis();
 }
 
+bool IRAM_ATTR onVsync(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t *, void *) {
+  BaseType_t woken = pdFALSE;
+  if (flushTask) {
+    vTaskNotifyGiveFromISR(flushTask, &woken);
+  }
+  return woken == pdTRUE;
+}
+
+// DIRECT mode: LVGL has drawn straight into the hidden frame buffer. After the last area
+// of a frame, hand that buffer to the panel and wait for the VSYNC at which it takes
+// over, so LVGL never draws into the buffer that is on screen.
 void flushDisplay(lv_display_t *disp, const lv_area_t *area, uint8_t *pixels) {
-  // Copy the rendered area into the frame buffer that is being scanned out; with
-  // auto_flush the GFX driver writes the touched cache lines back to PSRAM.
-  gfx.draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)pixels, lv_area_get_width(area), lv_area_get_height(area));
-  lv_disp_flush_ready(disp);
+  LV_UNUSED(area);
+  if (lv_display_flush_is_last(disp)) {
+    flushTask = xTaskGetCurrentTaskHandle();
+    esp_lcd_panel_draw_bitmap(panel, 0, 0, kScreen, kScreen, pixels);  // swaps, no copy
+    ulTaskNotifyTake(pdTRUE, 0);                    // drop a VSYNC from before the swap
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60));    // the swap happens at the next one
+    frontBuffer = pixels;
+  }
+  lv_display_flush_ready(disp);
 }
 
 void roundArea(lv_event_t *event) {
@@ -937,6 +955,59 @@ void buildMainPage(lv_obj_t *screen) {
   applyBottomBar();
 }
 
+bool initPanel() {
+  // ST7701 setup over the expander's software SPI (what Arduino_RGB_Display::begin does).
+  if (!expander.begin()) {
+    return false;
+  }
+  expander.sendCommand(0x01);  // software reset
+  delay(120);
+  expander.batchOperation(st7701_type1_init_operations, sizeof(st7701_type1_init_operations));
+
+  esp_lcd_rgb_panel_config_t config = {};
+  config.clk_src = LCD_CLK_SRC_DEFAULT;
+  config.timings.pclk_hz = kPixelClockHz;
+  config.timings.h_res = kScreen;
+  config.timings.v_res = kScreen;
+  config.timings.hsync_front_porch = 10;
+  config.timings.hsync_pulse_width = 8;
+  config.timings.hsync_back_porch = 50;
+  config.timings.vsync_front_porch = 10;
+  config.timings.vsync_pulse_width = 8;
+  config.timings.vsync_back_porch = 20;
+  config.data_width = 16;
+  config.bits_per_pixel = 16;
+  config.num_fbs = 2;
+  config.dma_burst_size = 64;
+  config.hsync_gpio_num = BOARD_LCD_HSYNC;
+  config.vsync_gpio_num = BOARD_LCD_VSYNC;
+  config.de_gpio_num = BOARD_LCD_DE;
+  config.pclk_gpio_num = BOARD_LCD_PCLK;
+  config.disp_gpio_num = GPIO_NUM_NC;
+  const int dataPins[16] = {
+    BOARD_LCD_B0, BOARD_LCD_B1, BOARD_LCD_B2, BOARD_LCD_B3, BOARD_LCD_B4,
+    BOARD_LCD_G0, BOARD_LCD_G1, BOARD_LCD_G2, BOARD_LCD_G3, BOARD_LCD_G4, BOARD_LCD_G5,
+    BOARD_LCD_R0, BOARD_LCD_R1, BOARD_LCD_R2, BOARD_LCD_R3, BOARD_LCD_R4,
+  };
+  for (int i = 0; i < 16; ++i) {
+    config.data_gpio_nums[i] = dataPins[i];
+  }
+  config.flags.fb_in_psram = 1;
+
+  if (esp_lcd_new_rgb_panel(&config, &panel) != ESP_OK) {
+    return false;
+  }
+  esp_lcd_rgb_panel_event_callbacks_t callbacks = {};
+  callbacks.on_vsync = onVsync;
+  esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, nullptr);
+  if (esp_lcd_panel_reset(panel) != ESP_OK || esp_lcd_panel_init(panel) != ESP_OK ||
+      esp_lcd_rgb_panel_get_frame_buffer(panel, 2, &frameBuffers[0], &frameBuffers[1]) != ESP_OK) {
+    return false;
+  }
+  frontBuffer = frameBuffers[0];
+  return true;
+}
+
 bool initDisplay() {
   Wire.begin(BOARD_I2C_SDA, BOARD_I2C_SCL);
   expander.pinMode(BOARD_EXPANDER_TOUCH_RST, OUTPUT);
@@ -948,11 +1019,10 @@ bool initDisplay() {
   expander.digitalWrite(BOARD_EXPANDER_TOUCH_RST, HIGH);
   delay(150);
 
-  if (!gfx.begin()) {
+  if (!initPanel()) {
     Serial.println("DISPLAY FAILED");
     return false;
   }
-  gfx.fillScreen(RGB565_BLACK);
 
   touch.setPins(-1, -1);
   touchReady = touch.begin(Wire, GT911_SLAVE_ADDRESS_L, BOARD_I2C_SDA, BOARD_I2C_SCL);
@@ -964,22 +1034,14 @@ bool initDisplay() {
 
   lv_init();
   lv_tick_set_cb(millisTick);
-  // PARTIAL mode: LVGL renders only the changed areas into a small draw buffer, which
-  // flushDisplay() copies into the on-screen PSRAM frame buffer. Full-screen re-renders
-  // starved the RGB scan-out of PSRAM bandwidth and made the panel flicker.
-  // The draw buffer lives in PSRAM: the TLS stack used by the board-side quota fetch can
-  // only allocate from internal RAM (CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC) and needs a large
-  // contiguous block. Costs ~40 ms on full-panel changes; small updates are unaffected.
-  constexpr size_t kDrawLines = 40;
-  const size_t drawBufBytes = BOARD_LCD_WIDTH * kDrawLines * sizeof(uint16_t);
-  void *drawBuf = heap_caps_malloc(drawBufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!drawBuf) {
-    Serial.println("LVGL DRAW BUFFER ALLOC FAILED");
-    return false;
-  }
-  display = lv_display_create(480, 480);
+  // DIRECT mode on the two frame buffers: LVGL redraws only what changed, then copies
+  // those areas into the other buffer before drawing the next frame (no full redraws,
+  // which starved the scan-out of PSRAM bandwidth and made the panel flicker).
+  // Nothing here uses internal RAM: the TLS stack for the quota fetch needs it.
+  const size_t frameBytes = kScreen * kScreen * sizeof(uint16_t);
+  display = lv_display_create(kScreen, kScreen);
   lv_display_set_flush_cb(display, flushDisplay);
-  lv_display_set_buffers(display, drawBuf, nullptr, drawBufBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_buffers(display, frameBuffers[0], frameBuffers[1], frameBytes, LV_DISPLAY_RENDER_MODE_DIRECT);
   lv_indev_t *input = lv_indev_create();
   lv_indev_set_type(input, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(input, readTouch);
@@ -1292,5 +1354,5 @@ void voice_ui_show_quota(bool show) {
 }
 
 const uint16_t *voice_ui_framebuffer() {
-  return (const uint16_t *)gfx.getFramebuffer();
+  return (const uint16_t *)frontBuffer;
 }
