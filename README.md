@@ -107,7 +107,7 @@ WiFi 和 key 只保存在板子里，脚本不会打印。之后打开额度卡�
 
 | 命令 | 作用 |
 | --- | --- |
-| `PING` | 回复 `PONG VIBEMIC 1` |
+| `PING` | 回复 `PONG VIBEMIC 1 uptime=运行秒数 reset=上次启动原因`（crash / task-watchdog 等表示板子自己重启过） |
 | `TASK` | 新任务，进度清零 |
 | `STATE <idle\|working\|waiting\|done\|error> [动作\|对象]` | Agent 状态（由插件发送） |
 | `QUOTA 已用 上限 重置分钟 剩余天数 本周已用` | 中转站额度（美元） |

@@ -258,7 +258,7 @@ void setup() {
 }
 
 // Line-based serial protocol (USB CDC, 115200, '\n' terminated):
-//   PING                                  -> "PONG VIBEMIC 1"
+//   PING                                  -> "PONG VIBEMIC 1 uptime=<s> reset=<why it last started>"
 //   WIFI ssid|pass, QKEY url|key, NET, WIFISCAN  -> board WiFi + quota config (quota_client.cpp)
 //   TASK                                  -> a new request: reset the progress count
 //   STATE <idle|working|waiting|done|error> [action|detail]
@@ -314,7 +314,14 @@ void handleCommand(char *line) {
     return;
   }
   if (strcmp(line, "PING") == 0) {
-    Serial.println("PONG VIBEMIC 1");
+    // Uptime and the reason for the last start tell whether the board restarted by itself.
+    static const char *const kReasons[] = {"unknown", "power-on", "external", "software", "crash",
+                                           "interrupt-watchdog", "task-watchdog", "watchdog",
+                                           "deep-sleep", "brownout", "sdio", "usb", "jtag", "efuse",
+                                           "power-glitch", "cpu-lockup"};
+    const unsigned reason = (unsigned)esp_reset_reason();
+    Serial.printf("PONG VIBEMIC 1 uptime=%lus reset=%s\n", (unsigned long)(millis() / 1000),
+                  reason < sizeof(kReasons) / sizeof(kReasons[0]) ? kReasons[reason] : "other");
   } else if (strncmp(line, "TASK", 4) == 0) {
     voice_ui_new_task();
   } else if (strncmp(line, "STATE ", 6) == 0) {
