@@ -85,14 +85,56 @@ def candidate_ports():
     return unique
 
 
+WRITE_TIMEOUT_MS = 300
+
+
+def _write_windows(port, payload):
+    """Write with a timeout. A plain open()/write() on a COM port waits forever when the
+    device doesn't read (e.g. an erased chip or other firmware), and the stuck hook then
+    keeps the port locked for everyone else."""
+    import ctypes
+    from ctypes import wintypes
+
+    class COMMTIMEOUTS(ctypes.Structure):
+        _fields_ = [(name, wintypes.DWORD) for name in (
+            "ReadIntervalTimeout", "ReadTotalTimeoutMultiplier", "ReadTotalTimeoutConstant",
+            "WriteTotalTimeoutMultiplier", "WriteTotalTimeoutConstant")]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.SetCommTimeouts.argtypes = [wintypes.HANDLE, ctypes.POINTER(COMMTIMEOUTS)]
+    kernel32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                                   ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    GENERIC_WRITE, OPEN_EXISTING = 0x40000000, 3
+    INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+    handle = kernel32.CreateFileW(r"\\.\%s" % port, GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+    if handle in (None, INVALID_HANDLE):
+        raise OSError(ctypes.get_last_error(), "cannot open %s" % port)
+    try:
+        timeouts = COMMTIMEOUTS(0, 0, 0, 0, WRITE_TIMEOUT_MS)
+        if not kernel32.SetCommTimeouts(handle, ctypes.byref(timeouts)):
+            raise OSError(ctypes.get_last_error(), "cannot set timeouts on %s" % port)
+        written = wintypes.DWORD(0)
+        ok = kernel32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None)
+        if not ok or written.value != len(payload):
+            raise OSError(ctypes.get_last_error(), "write to %s timed out" % port)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _write(port, payload):
     if os.name == "nt":
-        with open(r"\\.\%s" % port, "wb", buffering=0) as device:
-            device.write(payload)
+        _write_windows(port, payload)
         return
+    # Non-blocking: a device that doesn't read makes write() fail instead of hang.
     fd = os.open(port, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
     try:
-        os.write(fd, payload)
+        if os.write(fd, payload) != len(payload):
+            raise OSError("short write to %s" % port)
     finally:
         os.close(fd)
 
